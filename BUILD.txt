@@ -1,0 +1,21 @@
+G614JVR native kext source
+Derived from victorwitkamp/G814Keys commit 7cb679fb86982cbcb3000a7617221e734e73cc6d.
+Target: x86_64 macOS 26 (Darwin 25); OpenCore with Lilu.
+
+Build on macOS with Apple Clang, acidanthera/MacKernelSDK and a Lilu DEBUG
+bundle that includes Contents/Resources/Headers and Contents/Resources/Library.
+Run: make MKSDK=/path/to/MacKernelSDK LILU=/path/to/Lilu.kext
+Output: build/G614JVRkey.kext.
+
+This source has not been compiled or booted on macOS. Verify the SDK subclass
+overrides and exported IOHIDFamily symbols at build time. Use a backup EFI for
+the first boot. Replace the existing G614JVRkey bundle rather than adding a second
+one; keep its OpenCore Kernel/Add entry after Lilu. Stop G614JVR-Hotkeys before
+testing to avoid duplicate virtual events. Roll back using the old bundle or
+disable the plugin with -g614jvrkeyoff.
+
+Test physical typing and M1/M2, then Fn+F7/F8, and M3/M4/M5 -> F13/F14/F15.
+Check press/release and sleep/wake. This maps 5A AE to F14, including the Fn
+combination that shares that code. Bare Fn is intentionally outside this build.
+The kernel log prefix is g614jvrkey. Check for both 'routed' and
+'virtual keyboard published'. The test bundle does not send firmware commands.
