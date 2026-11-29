@@ -1,153 +1,100 @@
 # G614JVRkey
 
-把华硕 ROG 笔记本键盘的**私有 N‑Key 热键报告**翻译成 macOS 认识的原生按键。一个 Lilu 插件（内核扩展）。
+将华硕 ROG G614JVR 内置 N-Key 键盘的灯光与奥创热键映射为 macOS 可识别的 HID 输入。通过 OpenCore 加载的 Lilu 插件。
 
-Turns the ASUS ROG keyboard's **vendor N‑Key hotkey report** into native macOS keys. A Lilu plugin (kernel extension).
+A Lilu plugin that translates selected ASUS ROG G614JVR N-Key hotkeys into standard macOS HID input.
 
-- 目标设备 / Target device：`0x0B05:0x19B6`（ASUS `N-KEY Device`）
-- 目标系统 / Target OS：macOS 26（Darwin 25），x86_64
-- 依赖 / Requires：Lilu（OpenCore 注入）
-
----
+- 目标设备 / Target device: ASUS N-Key USB HID, `0x0B05:0x19B6`
+- 目标系统 / Target OS: macOS 26 (Darwin 25), x86_64
+- 运行依赖 / Runtime dependency: Lilu, loaded by OpenCore
 
 ## 中文
 
-### 背景
-
-华硕键盘的 F 行、M 键（奥创/Armoury Crate 里自定义的按键）**不走标准 HID 键盘集合**，而是塞在厂商报告里（Report ID `0x5A`）。macOS 收到这种报告只会当未知厂商数据丢掉，所以这些键在 Mac 上等于不存在。
-
-这个 kext 的做法是：在内核里拦下 IOHIDFamily 的 `AppleUserHIDDevice::handleReportWithTime`，把 `0x5A` 报告里的码取出来，再通过一个**自己发布的虚拟 HID 键盘**送出系统认识的键。
-
 ### 键位映射
 
-| N-Key 码（RID `0x5A`） | 物理键 | 输出到 macOS |
+| N-Key 报告 `0x5A` 的热键码 | 物理键 | macOS 输出 |
 |---|---|---|
-| `0x20` | `Fn`+`F7` | 屏幕亮度 +（Consumer `0x6F`） |
-| `0x10` | `Fn`+`F8` | 屏幕亮度 −（Consumer `0x70`） |
-| `0x7C` | M3 | `F13` |
-| `0xAE` | M4 | `F14` |
-| `0x38` | M5 | `F15` |
-| 其他 | — | 全部释放 |
+| `0x10` | Fn+F7 | 屏幕亮度减，Consumer `0x70` |
+| `0x20` | Fn+F8 | 屏幕亮度加，Consumer `0x6F` |
+| `0x7C` | M3 | F13 |
+| `0xAE` | M4 | F14 |
+| `0x38` | M5 / 奥创 | F15 |
 
-> 注意：M4 与某个 Fn 组合共用 `0xAE`，两者都会输出 `F14`。裸 `Fn` 键本 kext 不处理。
+M4 与一个 Fn 组合共用 `0xAE`，两者都会输出 F14。M1、M2 继续走系统已有的音量键路径。本版本的映射范围是上表所列热键。
 
 ### 工作原理
 
-1. Lilu 插件启动，等待 `com.apple.iokit.IOHIDFamily` 加载完成。
-2. 通过 `KernelPatcher::routeMultiple` 把 `AppleUserHIDDevice::handleReportWithTime` 换成自己的实现。
-3. 用 `IOService::addMatchingNotification` 盯住 VID/PID 为 `0x0B05/0x19B6` 的设备，并核对其报告描述符里确实有 Report ID `0x5A`，避免误抓同厂其他设备。
-4. 报告处理：
-   - 3 字节 `02 30 00` 厂商报告直接吞掉（返回成功，不让它变成杂散事件）；
-   - 6 字节且首字节为 `0x5A` 的报告，把第 2 字节（热键码）压进 32 项环形队列，再 `thread_call_enter` 叫醒工作线程。
-5. 工作线程首次运行时，在 `IOResources` 上 attach 一个 `G614VirtualHotkeys : IOHIDDevice`，注册两份报告：
-   - Report 1：3 位，对应 `F13`–`F15`，外加 5 位填充；
-   - Report 2：2 位，对应亮度加/减。
-6. 发送前去重（`sentKeys` / `sentBrightness`），状态没变就不重复发；队列满说明丢了状态转换，会先把队列清空并补发一次「全部释放」，防止粘键。
-7. 设备终止（拔掉/休眠重启枚举）时清空状态并释放按键。
+插件通过 Lilu 挂钩 IOHIDFamily 的 `AppleUserHIDDevice::handleReportWithTime`。它按 VID/PID 匹配内置键盘，并检查报告描述符里是否带有 Report ID `0x5A`。macOS 用户态也曾读到这些厂商报告及其 HID usage，映射把它们转换为系统可直接执行的亮度和键盘事件。
 
-### 安装
+- 仅对匹配设备拦截三字节输入报告 `02 30 00`。它表示 Consumer Power（`0x0C:0x0030`），实测会伴随裸 Fn 和部分 Fn 组合键出现。
+- 从六字节 `0x5A` 输入报告的第二个字节提取热键码，排入 32 项队列。工作线程用虚拟 `IOHIDDevice` 发出键盘或消费者控制报告。
+- 输出按状态去重。收到清零报告、队列溢出或设备终止时安排释放，以防粘键。其他报告继续交给原驱动。插件不会发出固件命令。
 
-1. 把 `G614JVRkey.kext` 放进 `EFI/OC/Kexts/`。
-2. `config.plist → Kernel → Add` 里加一条，**顺序必须在 Lilu 之后**：
+### 安装与回退
 
-   | 键 | 值 |
-   |---|---|
-   | `BundlePath` | `G614JVRkey.kext` |
-   | `ExecutablePath` | `Contents/MacOS/G614JVRkey` |
-   | `PlistPath` | `Contents/Info.plist` |
-   | `Identifier` | `org.g614jvr.G614JVRkey` |
+1. 在备用 EFI 的 `EFI/OC/Kexts/` 放入 `G614JVRkey.kext`。
+2. 在 `config.plist → Kernel → Add` 中添加下表条目，排在 Lilu 后面。移除或禁用旧 `G814Keys.kext` 的加载项，并停掉用户态热键测试程序，避免两个版本同时处理键盘。
+3. 用与 EFI 同版本的 `ocvalidate` 检查配置，再从备用 EFI 启动。需要回退时可禁用该条目或恢复备份。 [OpenCore 配置文档](https://github.com/acidanthera/OpenCorePkg/blob/master/Docs/Configuration.tex)
 
-3. **删掉旧的 `G814Keys.kext` 及其配置项**，否则会有两个虚拟键盘同时注入。
-4. 首次使用请留一份可回滚的 EFI。
-
-### 验证
-
-```bash
-log show --last boot --predicate 'process == "kernel"' | grep g614jvrkey
-```
-
-成功时应看到三条：
-
-```
-g614jvrkey: AppleUserHIDDevice::handleReportWithTime routed
-g614jvrkey: N-KEY 0b05:19b6 registry id 0x... taken
-g614jvrkey: virtual keyboard published
-```
-
-若第一条是 `not routed`，说明 IOHIDFamily 的符号没对上（系统版本不匹配），热键不会被处理。
-
-### 引导参数
-
-| 参数 | 作用 |
+| 字段 | 值 |
 |---|---|
-| `-g614jvrkeyoff` | 完全不加载本插件 |
-| `-g614jvrkeydbg` | 打开调试日志（需 DEBUG 版 Lilu） |
+| `BundlePath` | `G614JVRkey.kext` |
+| `ExecutablePath` | `Contents/MacOS/G614JVRkey` |
+| `PlistPath` | `Contents/Info.plist` |
+| `Enabled` | `true` |
+| `Arch` | `x86_64` |
 
-### 兼容性
+Bundle ID `org.g614jvr.G614JVRkey` 位于 kext 自带的 `Info.plist`。
 
-- **只要是同款键盘**（USB HID 接口、VID `0x0B05`、PID `0x19B6`、描述符里带 Report ID `0x5A` 的厂商报告），**大概率可以直接用这个 kext**，不用改代码。
-- 换机型只需核对码表：不同的 ROG 型号，`0x5A` 里各键的码值可能不同，改 `runWorker()` 里那串三元表达式即可。
-- 只处理 `0x5A` 这一路；`0x5D` 等其他私有报告没有接管，仍由系统忽略。
+### 构建和验证
 
-### 构建
+在 macOS 上用 Apple Clang、MacKernelSDK 和包含 `Contents/Resources/Headers`、`Contents/Resources/Library` 的 Lilu 构建包，例如带 SDK 资源的 DEBUG 版。
 
-需要 [acidanthera/MacKernelSDK](https://github.com/acidanthera/MacKernelSDK) 和一份带 `Contents/Resources/Headers`、`Contents/Resources/Library` 的 Lilu（DEBUG 版即可，编译期只用到头文件与 `plugin_start.cpp`）。
-
-```bash
+```sh
 make MKSDK=/path/to/MacKernelSDK LILU=/path/to/Lilu.kext
-# 产物：build/G614JVRkey.kext
+# build/G614JVRkey.kext
 ```
 
-### 已知限制
+```sh
+log show --last boot --predicate 'process == "kernel" AND eventMessage CONTAINS[c] "g614jvrkey"'
+```
 
-- 与用户态工具 `G614JVR2-Hotkeys` **不能同时运行**，会重复注入同一批按键；测 kext 前先把它停掉。
-- 未处理裸 `Fn` 修饰键（AppleHIDKeyboard 的 Fn 语义需要另一套实现）。
-- 码表来自 G614JVR（ROG 枪神 8）实测，其他机型未验证。
-- 不做任何固件写入，只读报告。
+日志中的 `routed`、N-Key 的 `taken` 和 `virtual keyboard published` 分别对应挂钩、设备匹配和虚拟设备发布。如果出现 `not routed`，先检查当前系统构建上的 IOHIDFamily 符号和 Lilu 挂钩结果。然后实测普通打字、M1/M2、亮度变化、F13–F15 的按下与松开，以及睡眠唤醒后的行为。
 
-### 许可
+- `-g614jvrkeyoff`：禁用插件。
+- `-g614jvrkeydbg`：启用调试日志，使用支持对应日志的 Lilu DEBUG 构建。
 
-BSD-3-Clause，源自 [victorwitkamp/G814Keys](https://github.com/victorwitkamp/G814Keys)（commit `7cb679f`），本仓库在其基础上改名与整理。
-
----
+**验证范围**：G614JVR 的码表来自 Windows USB 抓包和 macOS 原始 HID 日志。Power 过滤测试版与用户态亮度、F13–F15 输出分别通过了实测。合并后的 kext 仍应在目标系统上独立验收。其他机型需核对报告布局和码表，即使 VID/PID 一样也应先测试。
 
 ## English
 
-### What it does
+G614JVRkey hooks `AppleUserHIDDevice::handleReportWithTime`, matches the ASUS N-Key device by VID/PID and its report descriptor, and queues hotkey transitions for a kernel virtual HID device. It filters the matched keyboard's spurious Consumer Power input `02 30 00`.
 
-On ASUS ROG laptops the F-row and the Armoury Crate "M" keys are **not** part of the standard HID keyboard collection. They arrive in a vendor report (Report ID `0x5A`), which macOS discards as unknown vendor data.
-
-This kext hooks `AppleUserHIDDevice::handleReportWithTime` inside IOHIDFamily, extracts the hotkey code from those `0x5A` reports, and re-emits it through a virtual `IOHIDDevice` that macOS understands.
-
-### Mapping
-
-| N-Key code (`0x5A`) | Physical key | Emitted |
+| Code in report `0x5A` | Physical key | Output |
 |---|---|---|
-| `0x20` | `Fn`+`F7` | Brightness up (Consumer `0x6F`) |
-| `0x10` | `Fn`+`F8` | Brightness down (Consumer `0x70`) |
-| `0x7C` | M3 | `F13` |
-| `0xAE` | M4 | `F14` |
-| `0x38` | M5 | `F15` |
+| `0x10` | Fn+F7 | Brightness down (Consumer `0x70`) |
+| `0x20` | Fn+F8 | Brightness up (Consumer `0x6F`) |
+| `0x7C` | M3 | F13 |
+| `0xAE` | M4 | F14 |
+| `0x38` | M5 / Armoury Crate | F15 |
 
-M4 shares code `0xAE` with one Fn combination, so both produce `F14`. The bare `Fn` key is intentionally not handled.
+M4 shares its code with one Fn combination, and both emit F14. Bare Fn is outside the scope of this release. Firmware commands are outside the scope of the driver.
 
-### Install
+**Build and install.** Use Apple Clang, MacKernelSDK, and a Lilu build containing the plugin SDK. Run `make MKSDK=/path/to/MacKernelSDK LILU=/path/to/Lilu.kext`. Place `build/G614JVRkey.kext` in `EFI/OC/Kexts/` and add it after Lilu using the fields above. Disable the old G814Keys entry and stop the user-space mapper. Test using a backup EFI.
 
-Drop `G614JVRkey.kext` into `EFI/OC/Kexts/`, add a `Kernel → Add` entry **after Lilu** with `Identifier = org.g614jvr.G614JVRkey`, and remove the old `G814Keys.kext`. Keep a backup EFI for the first boot.
+**Verify.** Check the boot log for `routed`, `taken`, and `virtual keyboard published`. Confirm normal typing, M1/M2, brightness, F13–F15 press and release, and behaviour after sleep/wake. The G614JVR Power-filter test build and user-space mappings were tested separately. Verify the combined kext on the target macOS build.
 
-### Compatibility
+## 参考与致谢 / References and credits
 
-Same keyboard (`0x0B05:0x19B6` with a Report ID `0x5A` vendor report) **very likely works as is** — the code is keyed on the device and its descriptor, not on the model string. Other models only need the code table in `runWorker()` adjusted.
+- 上游代码、N-Key 报告挂钩及 Power 过滤思路 / Upstream code, N-Key hook, and Power filtering. [victorwitkamp/G814Keys](https://github.com/victorwitkamp/G814Keys/tree/7cb679f)
+- 华硕私有码和 N-Key 报告行为对照 / Cross-reference for ASUS vendor usages and report behaviour. [Linux hid-asus](https://github.com/torvalds/linux/blob/master/drivers/hid/hid-asus.c)
+- 虚拟 HID 事件和 Fn 方案调研 / Virtual HID events and previously explored Fn behaviour. [Karabiner-Elements](https://github.com/pqrs-org/Karabiner-Elements/blob/main/DEVELOPMENT.md) · [Karabiner-DriverKit-VirtualHIDDevice](https://github.com/pqrs-org/Karabiner-DriverKit-VirtualHIDDevice)
+- 插件接口、内核构建和引导配置 / Plugin API, kernel build, and boot configuration. [Lilu](https://github.com/acidanthera/Lilu) · [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK) · [OpenCorePkg](https://github.com/acidanthera/OpenCorePkg)
 
-### Build
+感谢设备所有者提供 Windows 和 macOS 抓包并进行实机测试。感谢 **OpenAI Codex** 和 **豆包 AI（Doubao AI）** 协助分析、实现与整理文档。
 
-```bash
-make MKSDK=/path/to/MacKernelSDK LILU=/path/to/Lilu.kext
-```
-### 致谢
+Thanks to the device owner for the Windows and macOS captures and hands-on testing, and to **OpenAI Codex** and **Doubao AI** for assistance with analysis, implementation, and documentation.
 
-感谢openAi 豆包 Ai
+## 许可 / License
 
-### License
-
-BSD-3-Clause. Derived from [victorwitkamp/G814Keys](https://github.com/victorwitkamp/G814Keys) (commit `7cb679f`).
+BSD-3-Clause. Derived from G814Keys commit `7cb679f`. Keep the upstream copyright notice and license when redistributing. [Upstream license](https://github.com/victorwitkamp/G814Keys/blob/7cb679f/LICENSE)
