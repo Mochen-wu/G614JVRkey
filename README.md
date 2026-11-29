@@ -144,6 +144,9 @@ Same keyboard (`0x0B05:0x19B6` with a Report ID `0x5A` vendor report) **very lik
 ```bash
 make MKSDK=/path/to/MacKernelSDK LILU=/path/to/Lilu.kext
 ```
+### 致谢
+
+感谢openAi 豆包 Ai
 
 ### License
 
